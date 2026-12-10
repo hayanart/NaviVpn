@@ -1,0 +1,86 @@
+#!/bin/bash
+# backupx - automatic backup (cron: 0 0,6,12,18 * * * root backupx)
+# Saves a local zip in /root/backup-auto (last 3 kept) and, when the owner configured
+# his own bot in /etc/bot/.bot.db (`#bot# <TOKEN> <CHATID>`), sends the zip to that bot.
+# Zip layout (same as backup / mbot-backup / restore):
+#   backup/FORMAT                       "navivpn-backup-v2"
+#   backup/{passwd,shadow,group,gshadow,crontab}   (restore merges only customer accounts)
+#   backup/etc/..., backup/var/...      mirror of the original paths
+
+umask 077
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# one run at a time
+exec 9>/run/backupx.lock
+flock -n 9 || exit 0
+
+command -v zip >/dev/null 2>&1 || { echo "backupx: zip tidak terpasang" >&2; exit 1; }
+
+OUTDIR=/root/backup-auto
+KEEP=3
+domain=$(cat /etc/xray/domain 2>/dev/null)
+MYIP=$(cat /etc/xray/ipvps 2>/dev/null)
+[[ -z $MYIP ]] && MYIP=$(curl -s --max-time 10 ipv4.icanhazip.com)
+[[ -z $MYIP ]] && MYIP=unknown
+stamp=$(date +"%Y%m%d-%H%M")
+date_h=$(date +"%Y-%m-%d %H:%M")
+
+make_backup_dir() {
+    local B=$1 p f
+    mkdir -p "$B"
+    echo "navivpn-backup-v2" >"$B/FORMAT"
+    for f in passwd shadow group gshadow crontab; do
+        cp -p "/etc/$f" "$B/" 2>/dev/null
+    done
+    for p in /etc/vmess /etc/vless /etc/trojan /etc/shadowsocks /etc/kyt/limit /etc/limit \
+        /etc/bot /etc/noobzvpns /etc/user /var/lib/kyt /var/www/html; do
+        [[ -e $p ]] || continue
+        mkdir -p "$B$(dirname "$p")" && cp -a "$p" "$B$(dirname "$p")/" 2>/dev/null
+    done
+    for f in /etc/ssh/.ssh.db /etc/xray/config.json /etc/xray/domain /etc/xray/dns \
+        /etc/slowdns/server.key /etc/slowdns/server.pub; do
+        [[ -e $f ]] || continue
+        mkdir -p "$B$(dirname "$f")" && cp -a "$f" "$B$f" 2>/dev/null
+    done
+    # sockets/fifos/devices (e.g. /etc/noobzvpns/db.socket) make zip fail: keep regular files only
+    find "$B" \( -type s -o -type p -o -type c -o -type b \) -delete 2>/dev/null
+}
+
+tmp=$(mktemp -d /root/.backupx.XXXXXX) || exit 1
+trap 'rm -rf "$tmp"' EXIT
+make_backup_dir "$tmp/backup"
+
+mkdir -p "$OUTDIR" && chmod 700 "$OUTDIR"
+zipfile="$OUTDIR/backup-${MYIP}-${stamp}.zip"
+(cd "$tmp" && zip -rq "$zipfile" backup) || { echo "backupx: gagal membuat zip" >&2; exit 1; }
+chmod 600 "$zipfile"
+
+# keep only the newest $KEEP automatic backups
+ls -1t "$OUTDIR"/backup-*.zip 2>/dev/null | tail -n +$((KEEP + 1)) | xargs -r rm -f
+
+mkdir -p /etc/funny
+echo "$date_h backup lokal: $zipfile" >>/etc/funny/backup.log
+
+# send to the owner's own bot (first #bot# line), if any
+botline=$(grep -m1 -E '^#bot# ' /etc/bot/.bot.db 2>/dev/null)
+KEY=$(echo "$botline" | awk '{print $2}')
+CHATID=$(echo "$botline" | awk '{print $3}')
+if [[ -n $KEY && -n $CHATID ]]; then
+    TEKS="[ Information Your Backup Data ]
+================================
+Your IP      : $MYIP
+Domain       : $domain
+Date         : $date_h
+================================
+Restore: menu Backup > Restore (upload file ini ke VPS baru)"
+    if curl -s --max-time 120 -o /dev/null -w '%{http_code}' \
+        --form-string "chat_id=$CHATID" --form-string "caption=$TEKS" \
+        -F "document=@$zipfile" "https://api.telegram.org/bot$KEY/sendDocument" | grep -q '^200$'; then
+        echo "$date_h terkirim ke bot Telegram" >>/etc/funny/backup.log
+    else
+        echo "$date_h GAGAL kirim ke bot Telegram (backup lokal tetap ada)" >>/etc/funny/backup.log
+    fi
+fi
+
+[[ -t 1 ]] && echo "Backup tersimpan: $zipfile"
+exit 0

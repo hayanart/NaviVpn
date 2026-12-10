@@ -1,0 +1,144 @@
+#!/bin/bash
+# SlowDNS (dnstt) server: UDP 5300 (public UDP 53 is redirected to it),
+# tunnels to HAProxy 127.0.0.1:5301 (SSH -> Dropbear, WS/gRPC/TLS -> Xray).
+# The NS record "dns.<domain>" -> <domain> is created on Cloudflare when the
+# install used a Cloudflare token (/etc/xray/.cloudflare); otherwise you are
+# asked for an NS domain that you create yourself.
+REPO="${NAVI_REPO:-https://raw.githubusercontent.com/hayanart/NaviVpn/main/}"
+export NAVI_REPO="$REPO"
+SERVER_SHA256="451f9df1cb192aa5acae785295af114e84f69b1c376e2aa90c5758ff453ee3bc"
+CLIENT_SHA256="452fa23ef465b066f3607f7ba3f06a424643aa24f555cdc226da5524867f1380"
+# ePro Dev Team SlowDNS server (HTTP Custom 8.x stays at "DNSTT connecting" with plain dnstt);
+# same CLI and key files as dnstt. Closed source: runs sandboxed (DynamicUser), see the unit.
+# NAVI_SLOWDNS=dnstt keeps the plain upstream dnstt server instead.
+EPRO_SHA256="4a455c89e219cc7d045beaf425f3870a023056bbe593aeb9be55f2f2948f98b7"
+DOMAIN_PATH=$(cat /etc/xray/domain 2>/dev/null)
+NS_DOMAIN=""
+
+fetch_bin() { # url out sha256
+    local tmp
+    tmp=$(mktemp)
+    if curl -fsSL --retry 3 --max-time 300 "$1" -o "$tmp" && echo "$3  $tmp" | sha256sum -c --quiet >/dev/null 2>&1; then
+        install -m 755 "$tmp" "$2"
+        rm -f "$tmp"
+        return 0
+    fi
+    rm -f "$tmp"
+    echo "Download/checksum gagal: $1"
+    return 1
+}
+
+cf_api() {
+    curl -fsS --max-time 30 -H "Authorization: Bearer ${CF_TOKEN}" -H "Content-Type: application/json" "$@"
+}
+
+ns_domain_cloudflare() {
+    local API ZONE RECORD DATA OK NS
+    [[ -f /etc/xray/.cloudflare ]] || return 1
+    . /etc/xray/.cloudflare
+    [[ -n "$CF_ZONE" && -n "$CF_TOKEN" && "$DOMAIN_PATH" == *".${CF_ZONE}" ]] || return 1
+    command -v jq >/dev/null 2>&1 || apt-get install -y jq >/dev/null 2>&1
+    API=https://api.cloudflare.com/client/v4
+    NS="dns.${DOMAIN_PATH}"
+    echo "Updating DNS NS for ${NS}..."
+    ZONE=$(cf_api "${API}/zones?name=${CF_ZONE}&status=active" | jq -r '.result[0].id // empty')
+    [[ -n "$ZONE" ]] || return 1
+    RECORD=$(cf_api "${API}/zones/${ZONE}/dns_records?type=NS&name=${NS}" | jq -r '.result[0].id // empty')
+    DATA='{"type":"NS","name":"'"${NS}"'","content":"'"${DOMAIN_PATH}"'","ttl":120,"proxied":false}'
+    if [[ -n "$RECORD" ]]; then
+        OK=$(cf_api -X PUT "${API}/zones/${ZONE}/dns_records/${RECORD}" --data "$DATA" | jq -r .success)
+    else
+        OK=$(cf_api -X POST "${API}/zones/${ZONE}/dns_records" --data "$DATA" | jq -r .success)
+    fi
+    [[ "$OK" == "true" ]] || return 1
+    NS_DOMAIN="$NS"
+}
+
+ns_domain_manual() {
+    echo ""
+    echo "Buat NS record di DNS domain kamu, contoh:"
+    echo "   dns.${DOMAIN_PATH:-domainmu.com}   NS   ${DOMAIN_PATH:-domainmu.com}"
+    read -rp "Masukkan NS domain SlowDNS (kosong = lewati SlowDNS): " NS_DOMAIN
+    NS_DOMAIN=$(echo "$NS_DOMAIN" | tr -d '[:space:]' | tr 'A-Z' 'a-z')
+}
+
+write_server_unit() { # $1 = server binary
+    printf '%s\n' \
+        '[Unit]' \
+        'Description=Server SlowDNS' \
+        'After=network.target nss-lookup.target haproxy.service' \
+        'StartLimitIntervalSec=0' \
+        '' \
+        '[Service]' \
+        'Type=simple' \
+        '# throwaway user that cannot read the panel files; root copies only the key in' \
+        'DynamicUser=yes' \
+        'RuntimeDirectory=slowdns' \
+        'RuntimeDirectoryMode=0700' \
+        "ExecStartPre=+/bin/sh -c 'install -m 0400 -o \"\$\$(stat -c %%u /run/slowdns)\" /etc/slowdns/server.key /run/slowdns/server.key'" \
+        "ExecStart=$1 -udp :5300 -privkey-file /run/slowdns/server.key ${NS_DOMAIN} 127.0.0.1:5301" \
+        'CapabilityBoundingSet=' \
+        'NoNewPrivileges=true' \
+        'ProtectSystem=strict' \
+        'ProtectHome=yes' \
+        'PrivateTmp=yes' \
+        'PrivateDevices=yes' \
+        'ProtectKernelTunables=yes' \
+        'ProtectKernelModules=yes' \
+        'ProtectControlGroups=yes' \
+        'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK' \
+        'RestrictNamespaces=yes' \
+        'RestrictSUIDSGID=yes' \
+        'Restart=always' \
+        'RestartSec=3' \
+        '' \
+        '[Install]' \
+        'WantedBy=multi-user.target' >/etc/systemd/system/server.service
+}
+
+setup_dnstt() {
+    mkdir -p /etc/slowdns
+    fetch_bin "${REPO}files/slowdns/dnstt-server" /etc/slowdns/dnstt-server "$SERVER_SHA256" || return 1
+    fetch_bin "${REPO}files/slowdns/dnstt-client" /etc/slowdns/dnstt-client "$CLIENT_SHA256" || true
+    local bin=/etc/slowdns/dnstt-server
+    if [[ "${NAVI_SLOWDNS:-epro}" != "dnstt" && "$(uname -m)" == "x86_64" ]]; then
+        if fetch_bin "${REPO}files/slowdns/slowdns-epro" /etc/slowdns/slowdns-epro "$EPRO_SHA256"; then
+            bin=/etc/slowdns/slowdns-epro
+        else
+            echo "Server SlowDNS ePro gagal diunduh, memakai dnstt biasa (HTTP Custom 8.x tidak bisa)"
+        fi
+    fi
+    if [[ ! -s /etc/slowdns/server.key || ! -s /etc/slowdns/server.pub ]]; then
+        /etc/slowdns/dnstt-server -gen-key -privkey-file /etc/slowdns/server.key -pubkey-file /etc/slowdns/server.pub || return 1
+    fi
+    chmod 600 /etc/slowdns/server.key
+    echo "$NS_DOMAIN" >/etc/xray/dns
+    write_server_unit "$bin"
+    # the old test client (it connected to a foreign resolver) is not used any more
+    if [[ -f /etc/systemd/system/client.service ]]; then
+        systemctl disable --now client >/dev/null 2>&1
+        rm -f /etc/systemd/system/client.service
+    fi
+    systemctl daemon-reload
+    systemctl enable server >/dev/null 2>&1
+    systemctl restart server
+    echo "SlowDNS NS  : ${NS_DOMAIN}"
+    echo "SlowDNS PUB : $(cat /etc/slowdns/server.pub)"
+}
+
+# NS_PRESET (set by the installer or the menu, may be empty = skip): no second question
+if [[ -n "${NS_PRESET+x}" ]]; then
+    NS_DOMAIN=$(echo "$NS_PRESET" | tr -d '[:space:]' | tr 'A-Z' 'a-z')
+else
+    ns_domain_cloudflare || ns_domain_manual
+fi
+# the name goes into the systemd unit line: only a plain host name is accepted
+if [[ -n "$NS_DOMAIN" && ! "$NS_DOMAIN" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; then
+    echo "NS domain tidak valid: $NS_DOMAIN"
+    NS_DOMAIN=""
+fi
+if [[ -z "$NS_DOMAIN" ]]; then
+    echo "SlowDNS dilewati (tidak ada NS domain)."
+    exit 0
+fi
+setup_dnstt

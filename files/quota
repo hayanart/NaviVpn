@@ -1,0 +1,116 @@
+#!/bin/bash
+# Quota limit for Xray accounts: quota vmess | vless | trojan (runs forever)
+# /etc/<proto>/<user> = quota in bytes, /etc/limit/<proto>/<user> = used bytes (uplink + downlink)
+
+function send-log(){
+CHATID=$(grep -E "^#bot# " "/etc/bot/.bot.db" 2>/dev/null | cut -d ' ' -f 3)
+KEY=$(grep -E "^#bot# " "/etc/bot/.bot.db" 2>/dev/null | cut -d ' ' -f 2)
+[[ -z "$KEY" || -z "$CHATID" ]] && return
+TIME="10"
+URL="https://api.telegram.org/bot$KEY/sendMessage"
+TEXT="
+<code>────────────────────</code>
+<b>⚠️NOTIF QUOTA HABIS⚠️</b>
+<code>────────────────────</code>
+<code>Username  : </code><code>$user</code>
+<code>Usage     : </code><code>$total</code>
+<code>Limit Quota : </code><code>$cekdulu</code>
+<code>────────────────────</code>
+"
+curl -s --max-time $TIME --data-urlencode "chat_id=$CHATID" -d "disable_web_page_preview=1" --data-urlencode "text=$TEXT" -d "parse_mode=html" "$URL" >/dev/null
+}
+
+function con() {
+    local -i bytes=$1;
+    if [[ $bytes -lt 1024 ]]; then
+        echo "${bytes}B"
+    elif [[ $bytes -lt 1048576 ]]; then
+        echo "$(( (bytes + 1023)/1024 ))KB"
+    elif [[ $bytes -lt 1073741824 ]]; then
+        echo "$(( (bytes + 1048575)/1048576 ))MB"
+    else
+        echo "$(( (bytes + 1073741823)/1073741824 ))GB"
+    fi
+}
+
+# Bytes of counter $1 (uplink/downlink) of user $2 since the last call (read + reset in one API call).
+# Handles `"value": "123"`, `"value": 123` and a missing value (= 0); prints 0 if the counter does not exist yet.
+function get_stat() {
+    local out v
+    out=$(xray api stats --server=127.0.0.1:10000 -name "user>>>${2}>>>traffic>>>${1}" -reset 2>/dev/null) || { echo 0; return; }
+    v=$(echo "$out" | grep -oE '"value"[[:space:]]*:[[:space:]]*"?[0-9]+' | grep -oE '[0-9]+$' | head -n 1)
+    echo "${v:-0}"
+}
+
+# add the traffic of every account of marker $1 to /etc/limit/$2/<user>
+function count_usage() {
+  local tag="$1" proto="$2" user quota0 quota1
+  data=($(grep -E "^$tag " /etc/xray/config.json | cut -d ' ' -f 2 | sort | uniq))
+  mkdir -p /etc/limit/$proto
+  for user in "${data[@]}"
+  do
+    [[ $user =~ ^[A-Za-z0-9_-]+$ ]] || continue
+    quota0=$(( $(get_stat uplink "$user") + $(get_stat downlink "$user") ))
+    quota1=$(cat /etc/limit/$proto/${user} 2>/dev/null | tr -dc 0-9)
+    echo "$(( ${quota1:-0} + quota0 ))" > /etc/limit/$proto/"${user}"
+  done
+}
+
+# delete the accounts of marker $1 that used more than their quota
+function enforce() {
+  local tag="$1" proto="$2" changed=0 pakai bol
+  for user in "${data[@]}"
+  do
+    [[ $user =~ ^[A-Za-z0-9_-]+$ ]] || continue
+    cekdulu=$(cat /etc/$proto/${user} 2>/dev/null | tr -dc 0-9)
+    [[ ${#cekdulu} -gt 1 ]] || continue
+    pakai=$(cat /etc/limit/$proto/${user} 2>/dev/null | tr -dc 0-9)
+    [[ -n "$pakai" ]] || continue
+    if [[ ${pakai} -gt ${cekdulu} ]]; then
+      # config.json: marker line + its client line; .db: only this exact user's line
+      sed -i "/^$tag $user /{N;/\n},{/d}" /etc/xray/config.json
+      sed -i "/^### $user /d" /etc/$proto/.$proto.db
+      bol=$(cat /etc/limit/$proto/${user});
+      total=$(con ${bol})
+      send-log
+      rm -f /etc/limit/$proto/${user}
+      changed=1
+    fi
+  done
+  [[ $changed == 1 ]] && systemctl restart xray >> /dev/null 2>&1
+}
+
+function cekvmess(){ count_usage '###' vmess; }
+function cekvless(){ count_usage '#&' vless; }
+# "#! " with a space: Shadowsocks lines start with "#!#"
+function cektrojan(){ count_usage '#!' trojan; }
+
+function vmess(){
+while true; do
+sleep 30
+cekvmess
+enforce '###' vmess
+done
+}
+function vless(){
+while true; do
+sleep 30
+cekvless
+enforce '#&' vless
+done
+}
+function trojan(){
+while true; do
+sleep 30
+cektrojan
+enforce '#!' trojan
+done
+}
+
+if [[ ${1} == "vmess" ]]; then
+vmess
+elif [[ ${1} == "vless" ]]; then
+vless
+elif [[ ${1} == "trojan" ]]; then
+trojan
+fi
